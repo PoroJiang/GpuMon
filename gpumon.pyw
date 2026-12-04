@@ -79,6 +79,16 @@ def _hook(exc_type, exc, tb):
 sys.excepthook = _hook
 threading.excepthook = lambda args: _hook(args.exc_type, args.exc_value, args.exc_traceback)
 
+# user32 关键调用必须设 argtypes/restype：句柄被截断/传参错位 → 置顶静默失效（2026-12-05 实测坑）
+_user32 = ctypes.windll.user32
+_user32.GetParent.argtypes = [ctypes.wintypes.HWND]
+_user32.GetParent.restype = ctypes.wintypes.HWND
+_user32.SetWindowPos.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.HWND, ctypes.c_int,
+                                 ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.wintypes.UINT]
+_user32.SetWindowPos.restype = ctypes.wintypes.BOOL
+HWND_TOPMOST = ctypes.wintypes.HWND(-1)
+SWP_FLAGS = 0x0001 | 0x0002 | 0x0010   # SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE
+
 nvidia_smi = r"C:\Windows\System32\nvidia-smi.exe"
 if not os.path.exists(nvidia_smi):
     nvidia_smi = "nvidia-smi"
@@ -178,6 +188,57 @@ TOK_SCAN_S = 15        # 后台扫描周期（秒）
 TOK_EMOJI_S = 45       # Emoji 多久换一次随机
 TOK_CONFIG = os.path.join(HERE, "token_sources.ini")  # 统计源开关，改完即时生效
 PET_CONFIG = os.path.join(HERE, "pet.ini")            # 像素宠物设置，改完即时生效
+WIDGET_CONFIG = os.path.join(HERE, "widget.ini")      # 停靠模式/息屏档位/自由拖动位置
+
+def read_widget_cfg():
+    """widget.ini：dock=taskbar|free、idle_minutes=5/10/15/30、pos_x/pos_y（free 模式拖动位置）。"""
+    cfg = {"dock": "taskbar", "idle_minutes": 15, "pos_x": None, "pos_y": None}
+    try:
+        with open(WIDGET_CONFIG, encoding="utf-8") as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if "=" not in line:
+                    continue
+                k, v = (p.strip() for p in line.split("=", 1))
+                if k == "dock" and v in ("taskbar", "free"):
+                    cfg["dock"] = v
+                elif k == "idle_minutes":
+                    m = int(float(v))
+                    if m in (5, 10, 15, 30):
+                        cfg["idle_minutes"] = m
+                elif k in ("pos_x", "pos_y"):
+                    try:
+                        cfg[k] = int(v)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return cfg
+
+def write_widget_cfg(cfg):
+    text = (
+        "# GpuMon 窗口与息屏设置（设置窗口保存时自动写入）\n"
+        "#\n"
+        f"dock = {cfg.get('dock', 'taskbar')}          # taskbar=锁定任务栏条 / free=自由拖动（置顶）\n"
+        f"idle_minutes = {cfg.get('idle_minutes', 15)}    # 无操作多少分钟自动息屏（5/10/15/30）\n"
+    )
+    if cfg.get("pos_x") is not None and cfg.get("pos_y") is not None:
+        text += f"pos_x = {cfg['pos_x']}\npos_y = {cfg['pos_y']}\n"
+    try:
+        with open(WIDGET_CONFIG, "w", encoding="utf-8") as f:
+            f.write(text)
+        return True
+    except Exception:
+        return False
+
+def sync_system_display_timeout(minutes):
+    """把 Windows 电源计划的“关闭显示器”同步成同一档（用户点名：设置时同步到系统）。"""
+    for kind in ("ac", "dc"):
+        try:
+            subprocess.run(["powercfg", "/change", f"monitor-timeout-{kind}", str(minutes)],
+                           capture_output=True, timeout=8, creationflags=0x08000000)
+        except Exception:
+            log_exc("powercfg")
 _tok_file_cache = {}   # jsonl 路径 -> [已解析字节数, 累计 tokens]
 
 PRIVACY_TEXT = (
@@ -187,7 +248,7 @@ PRIVACY_TEXT = (
     "不读取任何对话内容、代码内容、文件内容；\n"
     "不联网、不上传、不共享任何数据。\n\n"
     "统计哪些软件由你决定：右键菜单「设置…」里勾选。\n\n"
-    "GpuMon © 2026 姜老阳 PoroJiang"
+    "GpuMon © 2026 姜老阳 PoroJiang · 小红书/抖音 @野生姜老阳"
 )
 
 # 统计源注册表：key = ini 开关名 / label = 设置窗口显示名 / desc = ini 注释
@@ -504,10 +565,37 @@ class SettingsWin(tk.Toplevel):
         tok = tok_sources()
         pcfg = pet.read_config(PET_CONFIG) if HAS_PET else {
             "enabled": False, "activities": [k for k, _ in ACT_LABELS], "speed": 1.0}
+        wcfg = read_widget_cfg()
+
+        f0 = tk.LabelFrame(self, text=" 窗口 / 息屏 ",
+                           bg=BG, fg=FG_OK, font=("Consolas", 10, "bold"))
+        f0.grid(row=0, column=0, sticky="we", padx=12, pady=(12, 6))
+        self.dock_var = tk.StringVar(self, value=wcfg.get("dock", "taskbar"))
+        tk.Label(f0, text="停靠", bg=BG, fg=FG_DIM, font=("Consolas", 10)
+                 ).grid(row=0, column=0, sticky="w", padx=10, pady=(5, 0))
+        tk.Radiobutton(f0, text="锁定任务栏条", variable=self.dock_var, value="taskbar",
+                       bg=BG, fg=FG_DIM, selectcolor=BG, activebackground=BG,
+                       activeforeground=FG_OK, font=("Consolas", 10)
+                       ).grid(row=0, column=1, sticky="w", pady=(5, 0))
+        tk.Radiobutton(f0, text="自由拖动（置顶）", variable=self.dock_var, value="free",
+                       bg=BG, fg=FG_DIM, selectcolor=BG, activebackground=BG,
+                       activeforeground=FG_OK, font=("Consolas", 10)
+                       ).grid(row=0, column=2, sticky="w", padx=8, pady=(5, 0))
+        self.idle_var = tk.IntVar(self, value=wcfg.get("idle_minutes", 15))
+        tk.Label(f0, text="息屏", bg=BG, fg=FG_DIM, font=("Consolas", 10)
+                 ).grid(row=1, column=0, sticky="w", padx=10, pady=(2, 0))
+        for i, m in enumerate((5, 10, 15, 30)):
+            tk.Radiobutton(f0, text=f"{m} 分钟", variable=self.idle_var, value=m,
+                           bg=BG, fg=FG_DIM, selectcolor=BG, activebackground=BG,
+                           activeforeground=FG_OK, font=("Consolas", 10)
+                           ).grid(row=1, column=1 + i, sticky="w", pady=(2, 0))
+        tk.Label(f0, text="保存时同步 Windows 电源计划的“关闭显示器”时间", bg=BG, fg=FG_DIM,
+                 font=("Consolas", 8)).grid(row=2, column=0, columnspan=5, sticky="w",
+                                            padx=10, pady=(0, 5))
 
         f1 = tk.LabelFrame(self, text=" Token 统计源（只读用量数字，不碰内容） ",
                            bg=BG, fg=FG_OK, font=("Consolas", 10, "bold"))
-        f1.grid(row=0, column=0, sticky="we", padx=12, pady=(12, 6))
+        f1.grid(row=1, column=0, sticky="we", padx=12, pady=6)
         self.tok_vars = {}
         for i, (key, label, _desc) in enumerate(TOKEN_SOURCES):
             v = tk.IntVar(self, value=1 if tok.get(key, True) else 0)
@@ -517,9 +605,9 @@ class SettingsWin(tk.Toplevel):
                            font=("Consolas", 10)).grid(row=i // 3, column=i % 3,
                                                        sticky="w", padx=10, pady=2)
 
-        f2 = tk.LabelFrame(self, text=" 像素宠物（海鸥身 + 猫头） ",
+        f2 = tk.LabelFrame(self, text=" 像素宠物（10 角色 10 选 1） ",
                            bg=BG, fg=FG_OK, font=("Consolas", 10, "bold"))
-        f2.grid(row=1, column=0, sticky="we", padx=12, pady=6)
+        f2.grid(row=2, column=0, sticky="we", padx=12, pady=6)
         self.pet_on = tk.IntVar(self, value=1 if pcfg.get("enabled", True) else 0)
         tk.Checkbutton(f2, text="启用宠物（关掉自动退回随机 emoji）", variable=self.pet_on,
                        bg=BG, fg=FG_DIM, selectcolor=BG, activebackground=BG,
@@ -552,15 +640,27 @@ class SettingsWin(tk.Toplevel):
                  bg=BG, fg=FG_DIM, highlightthickness=0, troughcolor="#2a2a2a", length=200
                  ).grid(row=4, column=1, columnspan=2, sticky="we", pady=(2, 8))
 
-        tk.Label(self, text="GpuMon © 2026 姜老阳 PoroJiang", bg=BG, fg=FG_DIM,
-                 font=("Consolas", 9)).grid(row=2, column=0, sticky="w", padx=14, pady=(6, 0))
+        tk.Label(self, text="GpuMon © 2026 姜老阳 PoroJiang · 小红书/抖音 @野生姜老阳", bg=BG, fg=FG_DIM,
+                 font=("Consolas", 9)).grid(row=3, column=0, sticky="w", padx=14, pady=(6, 0))
         bf = tk.Frame(self, bg=BG)
-        bf.grid(row=3, column=0, sticky="e", padx=12, pady=(2, 12))
+        bf.grid(row=4, column=0, sticky="e", padx=12, pady=(2, 12))
         tk.Button(bf, text="保存", command=self._save, width=8).pack(side="left", padx=4)
         tk.Button(bf, text="取消", command=self.destroy, width=8).pack(side="left")
 
     def _save(self):
         try:
+            # 窗口 / 息屏：写 widget.ini + 同步系统电源计划
+            old = read_widget_cfg()
+            new_cfg = {"dock": self.dock_var.get(), "idle_minutes": int(self.idle_var.get()),
+                       "pos_x": old.get("pos_x"), "pos_y": old.get("pos_y")}
+            write_widget_cfg(new_cfg)
+            sync_system_display_timeout(new_cfg["idle_minutes"])
+            try:
+                self.master._wcfg = read_widget_cfg()
+                if new_cfg["dock"] == "taskbar":
+                    self.master._dock()
+            except Exception:
+                pass
             write_tok_sources({k: bool(v.get()) for k, v in self.tok_vars.items()})
             acts = [k for k, v in self.act_vars if v.get()]
             if HAS_PET:
@@ -650,9 +750,18 @@ class Mon(tk.Tk):
         self._tok_today = 0      # 今日 token 总量
         self._emo_tier = -1      # 当前干劲等级（-1 强制首轮选表情）
         self._emo_t = 0.0
+        self._wcfg = read_widget_cfg()   # 停靠模式 / 息屏档位
+        self._drag_off = None            # 自由拖动模式的抓取偏移
+        if self._wcfg.get("dock") == "free" and self._wcfg.get("pos_x") is not None:
+            self.geometry(f"+{self._wcfg['pos_x']}+{self._wcfg['pos_y']}")
+        for w in (self, self.lbl, self.emo, self.pet_lbl):
+            w.bind("<Button-1>", self._drag_start)
+            w.bind("<B1-Motion>", self._drag_move)
+            w.bind("<ButtonRelease-1>", self._drag_end)
         threading.Thread(target=self._ping_loop, daemon=True).start()
         threading.Thread(target=self._tok_loop, daemon=True).start()
         self.after(200, self._pet_anim)
+        self.after(300, self._reassert)
         self.tray = None
         self.bind("<Button-3>", self.menu_up)
         self.menu = tk.Menu(self, tearoff=0)
@@ -792,6 +901,8 @@ class Mon(tk.Tk):
 
     def _dock(self):
         # 每轮校准：嵌在任务栏条内左下角（任务栏高度/分辨率变了也跟得上）
+        if self._wcfg.get("dock") != "taskbar":
+            return  # 自由拖动模式：位置归用户管，置顶由 _reassert 每 300ms 保证
         self.update_idletasks()
         wl, wt, wr, wb = work_area()
         screen_h = ctypes.windll.user32.GetSystemMetrics(1)  # SM_CYSCREEN 主屏高
@@ -804,13 +915,43 @@ class Mon(tk.Tk):
         dx = wl + MARGIN
         if (self.winfo_x(), self.winfo_y()) != (dx, dy):
             self.geometry(f"+{dx}+{dy}")
-        # 强制置顶：全屏游戏/别的 topmost 窗口会把本窗压到任务栏底下（2026-12-04 实测：
-        # 进程活着、内容在画，但 WindowFromPoint 命中的是 Shell_TrayWnd = 被任务栏盖住），
-        # 每轮重新钉到 HWND_TOPMOST 带最前；SWP_NOACTIVATE 不抢焦点
-        hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
-        ctypes.windll.user32.SetWindowPos(
-            hwnd, ctypes.wintypes.HWND(-1), 0, 0, 0, 0,
-            0x0001 | 0x0002 | 0x0010)  # SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE
+        # 强制置顶：全屏游戏/别的 topmost 窗口/点任务栏都会压层级，靠 _reassert 每 300ms 钉回来
+        self._raise_topmost()
+
+    def _hwnd(self):
+        h = _user32.GetParent(ctypes.wintypes.HWND(self.winfo_id()))
+        return h if h else ctypes.wintypes.HWND(self.winfo_id())
+
+    def _raise_topmost(self):
+        _user32.SetWindowPos(self._hwnd(), HWND_TOPMOST, 0, 0, 0, 0, SWP_FLAGS)
+
+    def _reassert(self):
+        # 每 300ms 钉回置顶层最前：点任务栏/全屏应用压住也马上浮回来（用户点名"一直存在"）
+        try:
+            self.attributes("-topmost", True)
+            self._raise_topmost()
+        except Exception:
+            log_exc("reassert")
+        self.after(300, self._reassert)
+
+    # ---- 自由拖动（free 模式）：左键拖到任意位置，松手记住位置 ----
+    def _drag_start(self, e):
+        if self._wcfg.get("dock") != "free":
+            return
+        self._drag_off = (e.x_root - self.winfo_x(), e.y_root - self.winfo_y())
+
+    def _drag_move(self, e):
+        if self._wcfg.get("dock") != "free" or not self._drag_off:
+            return
+        ox, oy = self._drag_off
+        self.geometry(f"+{e.x_root - ox}+{e.y_root - oy}")
+
+    def _drag_end(self, e):
+        if self._wcfg.get("dock") != "free" or not self._drag_off:
+            return
+        self._drag_off = None
+        self._wcfg["pos_x"], self._wcfg["pos_y"] = self.winfo_x(), self.winfo_y()
+        write_widget_cfg(self._wcfg)
 
     def menu_up(self, e):
         try:
@@ -865,13 +1006,14 @@ class Mon(tk.Tk):
             dn = up = "  n/a"
         netstr = f"   PING {pstr}   ↓{dn} ↑{up}"
 
-        # 息屏倒计时：无操作满 15 分钟自动关屏；任何输入立即归零重计（用户点名放行1）
+        # 息屏倒计时：无操作满设定分钟数自动关屏；任何输入立即归零重计（档位在「设置…」里选）
         idle = idle_seconds()
         if idle is None:
             scr = "n/a"
         else:
-            remain = max(0, IDLE_LIMIT_S - int(idle))
-            if idle >= IDLE_LIMIT_S and not self._fired:
+            limit = int(self._wcfg.get("idle_minutes", 15)) * 60
+            remain = max(0, limit - int(idle))
+            if idle >= limit and not self._fired:
                 screen_off()
                 self._fired = True
             if self._fired and idle < 5:
