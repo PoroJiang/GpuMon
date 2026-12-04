@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# Mac port of GpuMon (C) 2026 LaoYang
+# Mac port of GpuMon (C) 2026 姜老阳 PoroJiang
 # GpuMon macOS 移植版：屏幕左下角常驻置顶小窗（可左键拖动），两行 + 右侧像素宠物 + 可选托盘图标
 # 行1：GPU%/显存或显卡占用/温度 + VPN ping/下行/上行 + 息屏倒计时
 # 行2：CPU%/内存/风扇转速 + AI Token（每分钟速率+今日总量）

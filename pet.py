@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# GpuMon 像素宠物：海鸥身体 + 猫头的像素小人（18x18 逻辑像素、2x 最近邻放大）
+# GpuMon 像素宠物 © 2026 姜老阳 PoroJiang：海鸥身体 + 猫头的像素小人（18x18 逻辑像素、2x 最近邻放大）
 # 动作滚动：workout 健身 / run 跑步 / lift 举重 / badminton 羽毛球 / sport 跳绳 / office 办公
 # 纯画图模块：不联网、不读任何个人信息（隐私承诺与 GpuMon 一致）
 from PIL import Image, ImageDraw
@@ -147,6 +147,29 @@ def render(activity, frame):
     fn = ACTIVITIES.get(activity, _workout)
     fn(ImageDraw.Draw(img), frame % 3)
     return img.resize((GRID * SCALE, GRID * SCALE), Image.NEAREST)
+
+def write_config(path, cfg):
+    """把设置写回 pet.ini（保持人类可读格式，设置窗口用）。"""
+    acts = ", ".join(a for a in (cfg.get("activities") or DEFAULT_ACTIVITIES) if a in ACTIVITIES)
+    text = (
+        "# GpuMon 像素宠物设置（保存即生效，不用重启）\n"
+        "# 角色：海鸥身体 + 猫头的像素小人，在小窗右侧滚动做动作\n"
+        "#\n"
+        "# 隐私承诺：宠物只是一张本地画出来的像素图，不联网、不读任何信息。\n"
+        "#\n"
+        f"enabled = {1 if cfg.get('enabled', True) else 0}\n"
+        "# 参与滚动的动作（可删减排序）：\n"
+        "#   workout 健身 / run 跑步 / lift 举重 / badminton 羽毛球 / sport 跳绳 / office 办公\n"
+        f"activities = {acts}\n"
+        "# 播放速度倍率（0.3 ~ 3.0）\n"
+        f"speed = {float(cfg.get('speed', 1.0)):.1f}\n"
+    )
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return True
+    except Exception:
+        return False
 
 def read_config(path):
     """pet.ini：enabled 1/0、activities 动作列表、speed 倍率。读失败给默认值。"""

@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-# GpuMon: 常驻桌面小窗（嵌在主屏任务栏条内、左下角，两行）+ 系统托盘图标
-# 行1：GPU%/显存/温度 + VPN ping/下行/上行  行2：CPU%/内存/风扇转速/息屏倒计时 + AI Token（每分钟速率+今日总量）
-# 行尾右侧：随机干劲 Emoji（今日 token 越多越有劲）；Token 源在 token_sources.ini 里选，只读用量数字不碰内容
-# 托盘图标：绿=小窗显示中，灰=小窗已隐藏；左键切换显示/隐藏，右键菜单可息屏/退出
-import os, re, time, glob, json, queue, random, sqlite3, threading, subprocess, socket, tkinter as tk
+# GpuMon © 2026 姜老阳 PoroJiang —— 常驻桌面小窗（嵌在主屏任务栏条内、左下角，两行）+ 系统托盘图标
+# 行1：GPU%/显存/温度 + VPN ping/下行/上行 + 息屏倒计时  行2：CPU%/内存/风扇转速 + AI Token（每分钟速率+今日总量）
+# 行尾右侧：像素宠物（海鸥身+猫头，pet.ini 自选动作），关闭时退回随机干劲 Emoji；Token 源/宠物都在「设置…」窗口里选
+# 托盘图标：绿=小窗显示中，灰=小窗已隐藏；左键切换显示/隐藏，右键菜单可设置/息屏/退出
+import os, re, sys, time, glob, json, queue, random, sqlite3, threading, traceback
+import subprocess, socket, tkinter as tk
 import tkinter.font as tkfont
 import tkinter.messagebox as msgbox
 import ctypes
@@ -53,6 +54,30 @@ TUN_NAME_HINTS = ("meta", "clash", "mihomo", "tun", "tap", "wintun", "sing")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FAN_FILE = os.path.join(HERE, "fan.txt")
+
+# ---- 黑匣子：pythonw 下 tk 回调一抛异常就是无声退出（stderr=None，回溯都打不出来），
+# 一切异常先落 gpumon.log 再继续跑；配合计划任务 GpuMonWatch 每 5 分钟自动复活 ----
+LOG_FILE = os.path.join(HERE, "gpumon.log")
+
+def log_exc(where):
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {where}\n")
+            traceback.print_exc(file=f)
+            f.write("\n")
+    except Exception:
+        pass
+
+def _hook(exc_type, exc, tb):
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] unhandled/thread\n")
+            f.write("".join(traceback.format_exception(exc_type, exc, tb)) + "\n")
+    except Exception:
+        pass
+
+sys.excepthook = _hook
+threading.excepthook = lambda args: _hook(args.exc_type, args.exc_value, args.exc_traceback)
 
 nvidia_smi = r"C:\Windows\System32\nvidia-smi.exe"
 if not os.path.exists(nvidia_smi):
@@ -162,7 +187,8 @@ PRIVACY_TEXT = (
     "· Claude Code —— 会话 JSONL 的 usage 字段（计数字段）\n\n"
     "不读取任何对话内容、代码内容、文件内容；\n"
     "不联网、不上传、不共享任何数据。\n\n"
-    "统计哪些软件由你决定：菜单「Token 统计源设置…」编辑 token_sources.ini。"
+    "统计哪些软件由你决定：右键菜单「设置…」里勾选。\n\n"
+    "GpuMon © 2026 姜老阳 PoroJiang"
 )
 
 def tok_sources():
@@ -291,17 +317,97 @@ def token_scan():
         t_today += a; t_all += b
     return t_today, t_all
 
-def open_tok_settings():
-    try:
-        os.startfile(TOK_CONFIG)
-    except Exception:
-        pass
+# ---- 设置窗口：Token 统计源 + 像素宠物（用户点名：不许弹 .ini 文件，给真窗口）----
+ACT_LABELS = [("workout", "健身"), ("run", "跑步"), ("lift", "举重"),
+              ("badminton", "羽毛球"), ("sport", "跳绳"), ("office", "办公")]
 
-def open_pet_settings():
+def write_tok_sources(en):
+    text = (
+        "# GpuMon Token 统计源开关（1=统计 0=忽略，保存即生效，不用重启）\n"
+        "#\n"
+        "# 隐私承诺：只读取各家 AI 工具自己记录的 token 用量数字，\n"
+        "# 不读取任何对话内容、代码内容、文件内容；不联网、不上传任何数据。\n"
+        "#\n"
+        "# 支持的软件（要加别的软件，跟毛球说一声，加一个解析器就行）：\n"
+        f"hermes = {1 if en.get('hermes', True) else 0}    # Hermes Agent（state.db 的用量表）\n"
+        f"codex  = {1 if en.get('codex', True) else 0}    # OpenAI Codex CLI（rollout 日志的用量记录）\n"
+        f"claude = {1 if en.get('claude', True) else 0}    # Claude Code（会话 JSONL 的 usage 字段）\n"
+    )
     try:
-        os.startfile(PET_CONFIG)
+        with open(TOK_CONFIG, "w", encoding="utf-8") as f:
+            f.write(text)
+        return True
     except Exception:
-        pass
+        return False
+
+class SettingsWin(tk.Toplevel):
+    def __init__(self, master):
+        super().__init__(master)
+        self.title("GpuMon 设置")
+        self.configure(bg=BG)
+        self.attributes("-topmost", True)
+        self.resizable(False, False)
+
+        tok = tok_sources()
+        pcfg = pet.read_config(PET_CONFIG) if HAS_PET else {
+            "enabled": False, "activities": [k for k, _ in ACT_LABELS], "speed": 1.0}
+
+        f1 = tk.LabelFrame(self, text=" Token 统计源（只读用量数字，不碰内容） ",
+                           bg=BG, fg=FG_OK, font=("Consolas", 10, "bold"))
+        f1.grid(row=0, column=0, sticky="we", padx=12, pady=(12, 6))
+        self.tok_vars = {}
+        for i, (key, label) in enumerate([("hermes", "Hermes"), ("codex", "Codex CLI"), ("claude", "Claude Code")]):
+            v = tk.IntVar(self, value=1 if tok.get(key, True) else 0)
+            self.tok_vars[key] = v
+            tk.Checkbutton(f1, text=label, variable=v, bg=BG, fg=FG_DIM, selectcolor=BG,
+                           activebackground=BG, activeforeground=FG_OK,
+                           font=("Consolas", 10)).grid(row=0, column=i, sticky="w", padx=10, pady=5)
+
+        f2 = tk.LabelFrame(self, text=" 像素宠物（海鸥身 + 猫头） ",
+                           bg=BG, fg=FG_OK, font=("Consolas", 10, "bold"))
+        f2.grid(row=1, column=0, sticky="we", padx=12, pady=6)
+        self.pet_on = tk.IntVar(self, value=1 if pcfg.get("enabled", True) else 0)
+        tk.Checkbutton(f2, text="启用宠物（关掉自动退回随机 emoji）", variable=self.pet_on,
+                       bg=BG, fg=FG_DIM, selectcolor=BG, activebackground=BG,
+                       activeforeground=FG_OK, font=("Consolas", 10)
+                       ).grid(row=0, column=0, columnspan=3, sticky="w", padx=10, pady=(5, 0))
+        self.act_vars = []
+        for i, (key, label) in enumerate(ACT_LABELS):
+            v = tk.IntVar(self, value=1 if key in pcfg.get("activities", []) else 0)
+            self.act_vars.append((key, v))
+            tk.Checkbutton(f2, text=label, variable=v, bg=BG, fg=FG_DIM, selectcolor=BG,
+                           activebackground=BG, activeforeground=FG_OK,
+                           font=("Consolas", 10)).grid(row=1 + i // 3, column=i % 3, sticky="w", padx=10)
+        self.speed = tk.DoubleVar(self, value=float(pcfg.get("speed", 1.0)))
+        tk.Label(f2, text="速度", bg=BG, fg=FG_DIM, font=("Consolas", 10)).grid(row=3, column=0, sticky="w", padx=10, pady=(2, 8))
+        tk.Scale(f2, from_=0.3, to=3.0, resolution=0.1, orient="horizontal", variable=self.speed,
+                 bg=BG, fg=FG_DIM, highlightthickness=0, troughcolor="#2a2a2a", length=200
+                 ).grid(row=3, column=1, columnspan=2, sticky="we", pady=(2, 8))
+
+        tk.Label(self, text="GpuMon © 2026 姜老阳 PoroJiang", bg=BG, fg=FG_DIM,
+                 font=("Consolas", 9)).grid(row=2, column=0, sticky="w", padx=14, pady=(6, 0))
+        bf = tk.Frame(self, bg=BG)
+        bf.grid(row=3, column=0, sticky="e", padx=12, pady=(2, 12))
+        tk.Button(bf, text="保存", command=self._save, width=8).pack(side="left", padx=4)
+        tk.Button(bf, text="取消", command=self.destroy, width=8).pack(side="left")
+
+    def _save(self):
+        try:
+            write_tok_sources({k: bool(v.get()) for k, v in self.tok_vars.items()})
+            acts = [k for k, v in self.act_vars if v.get()]
+            if HAS_PET:
+                pet.write_config(PET_CONFIG, {
+                    "enabled": bool(self.pet_on.get()),
+                    "activities": acts or [k for k, _ in ACT_LABELS],
+                    "speed": float(self.speed.get()),
+                })
+                try:
+                    self.master._pet_cfg = pet.read_config(PET_CONFIG)  # 即时生效
+                except Exception:
+                    pass
+        except Exception:
+            log_exc("settings_save")
+        self.destroy()
 
 # 干劲 Emoji：今日 tokens 越多等级越高，等级内随机换
 EMOJI_TIERS = [
@@ -361,6 +467,9 @@ class Mon(tk.Tk):
         self._pet_i = 0         # 帧号
         self._pet_act_i = 0     # 动作序号
         self._pet_cfg = pet.read_config(PET_CONFIG) if HAS_PET else {"enabled": False}
+        # tk 回调异常默认会在 pythonw 下变成无声退出 → 统一落黑匣子日志
+        self.report_callback_exception = lambda *a: log_exc("tk_callback")
+        self._settings = None  # 设置窗口（单例）
         self._size = None  # 窗口尺寸跟内容走，不再只量一次
         self._fired = False  # 已发过息屏指令，用户重新操作后才复位
         self._shown = True   # 小窗当前是否显示（托盘图标状态与之同步）
@@ -380,8 +489,7 @@ class Mon(tk.Tk):
         self.menu = tk.Menu(self, tearoff=0)
         self.menu.add_command(label="隐藏小窗", command=lambda: self._q.put(("toggle",)))
         self.menu.add_command(label="立即息屏", command=screen_off)
-        self.menu.add_command(label="Token 统计源设置…", command=open_tok_settings)
-        self.menu.add_command(label="宠物设置…", command=open_pet_settings)
+        self.menu.add_command(label="设置…", command=self.open_settings)
         self.menu.add_command(label="隐私说明", command=lambda: self._q.put(("privacy",)))
         self.menu.add_command(label="退出", command=lambda: self._q.put(("quit",)))
         if HAS_TRAY:
@@ -437,8 +545,9 @@ class Mon(tk.Tk):
                     self._pet_cfg = pet.read_config(PET_CONFIG)  # 等用户在设置里开启
                     ms = 1500
         except Exception:
-            pass
-        self.after(ms, self._pet_anim)
+            log_exc("pet_anim")
+        finally:
+            self.after(ms, self._pet_anim)
 
     # ---- 托盘图标（独立线程跑消息循环，只往队列投事件，Tk 线程统一执行）----
     def _tray_main(self):
@@ -450,8 +559,6 @@ class Mon(tk.Tk):
             self._q.put(("quit",))
         def on_settings(icon, item):
             self._q.put(("settings",))
-        def on_pet(icon, item):
-            self._q.put(("petsettings",))
         def on_privacy(icon, item):
             self._q.put(("privacy",))
         menu = pystray.Menu(
@@ -460,8 +567,7 @@ class Mon(tk.Tk):
             pystray.MenuItem(lambda item: "隐藏小窗" if self._shown else "显示小窗",
                              on_toggle, default=True),
             pystray.MenuItem("立即息屏", on_screenoff),
-            pystray.MenuItem("Token 统计源设置…", on_settings),
-            pystray.MenuItem("宠物设置…", on_pet),
+            pystray.MenuItem("设置…", on_settings),
             pystray.MenuItem("隐私说明", on_privacy),
             pystray.MenuItem("退出 GpuMon", on_quit),
         )
@@ -502,9 +608,7 @@ class Mon(tk.Tk):
                 elif kind == "screenoff":
                     screen_off()
                 elif kind == "settings":
-                    open_tok_settings()
-                elif kind == "petsettings":
-                    open_pet_settings()
+                    self.open_settings()
                 elif kind == "privacy":
                     msgbox.showinfo("GpuMon 隐私说明", PRIVACY_TEXT)
                 elif kind == "quit":
@@ -512,6 +616,8 @@ class Mon(tk.Tk):
                     return
         except queue.Empty:
             pass
+        except Exception:
+            log_exc("poll_tray")  # 菜单事件处理的异常也不能弄死进程
         self.after(TRAY_POLL_MS, self._poll_tray)
 
     def _dock(self):
@@ -537,9 +643,35 @@ class Mon(tk.Tk):
             0x0001 | 0x0002 | 0x0010)  # SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE
 
     def menu_up(self, e):
-        self.menu.tk_popup(e.x_root, e.y_root)
+        try:
+            self.menu.tk_popup(e.x_root, e.y_root)
+        except Exception:
+            log_exc("menu_up")  # tk_popup 在 Windows 偶发 grab failed，不能让它弄死进程
+
+    def open_settings(self):
+        # 设置窗口单例：开着就提到前面，不开新的
+        try:
+            if self._settings is not None and self._settings.winfo_exists():
+                self._settings.lift()
+                self._settings.focus_force()
+                return
+        except Exception:
+            pass
+        try:
+            self._settings = SettingsWin(self)
+        except Exception:
+            log_exc("open_settings")
 
     def tick(self):
+        # 全壳防崩：任何异常落日志后继续跑，绝不无声退出（pythonw 下裸异常=进程直接消失）
+        try:
+            self._tick_impl()
+        except Exception:
+            log_exc("tick")
+        finally:
+            self.after(REFRESH_MS, self.tick)
+
+    def _tick_impl(self):
         gpu = read_gpu()
         cpu = psutil.cpu_percent(interval=None)
         vm = psutil.virtual_memory()
@@ -632,7 +764,6 @@ class Mon(tk.Tk):
         slot.place(x=PADX + w_text + EMO_GAP, y=(h - sh) // 2)
         if self._shown:
             self._dock()
-        self.after(REFRESH_MS, self.tick)
 
 if __name__ == "__main__":
     # 单实例：快捷方式双击两次也不会开出第二个小窗/第二个托盘图标
