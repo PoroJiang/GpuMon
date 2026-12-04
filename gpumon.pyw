@@ -525,18 +525,32 @@ class SettingsWin(tk.Toplevel):
                        bg=BG, fg=FG_DIM, selectcolor=BG, activebackground=BG,
                        activeforeground=FG_OK, font=("Consolas", 10)
                        ).grid(row=0, column=0, columnspan=3, sticky="w", padx=10, pady=(5, 0))
+        # 角色 10 选 1
+        self._char_by_label = {}
+        for k, v in (pet.CHARACTERS.items() if HAS_PET else [("seagull_cat", {"label": "海鸥猫"})]):
+            self._char_by_label[v["label"]] = k
+        cur_key = pcfg.get("character", "seagull_cat")
+        cur_label = next((lb for lb, k in self._char_by_label.items() if k == cur_key), "海鸥猫")
+        self.char_label = tk.StringVar(self, value=cur_label)
+        tk.Label(f2, text="角色", bg=BG, fg=FG_DIM, font=("Consolas", 10)
+                 ).grid(row=1, column=0, sticky="w", padx=10, pady=(4, 0))
+        om = tk.OptionMenu(f2, self.char_label, *self._char_by_label.keys())
+        om.configure(bg=BG, fg=FG_DIM, activebackground=BG, activeforeground=FG_OK,
+                     highlightthickness=0, font=("Consolas", 10))
+        om["menu"].configure(bg=BG, fg=FG_DIM, activebackground="#2a2a2a")
+        om.grid(row=1, column=1, columnspan=2, sticky="w", padx=8, pady=(4, 0))
         self.act_vars = []
         for i, (key, label) in enumerate(ACT_LABELS):
             v = tk.IntVar(self, value=1 if key in pcfg.get("activities", []) else 0)
             self.act_vars.append((key, v))
             tk.Checkbutton(f2, text=label, variable=v, bg=BG, fg=FG_DIM, selectcolor=BG,
                            activebackground=BG, activeforeground=FG_OK,
-                           font=("Consolas", 10)).grid(row=1 + i // 3, column=i % 3, sticky="w", padx=10)
+                           font=("Consolas", 10)).grid(row=2 + i // 3, column=i % 3, sticky="w", padx=10)
         self.speed = tk.DoubleVar(self, value=float(pcfg.get("speed", 1.0)))
-        tk.Label(f2, text="速度", bg=BG, fg=FG_DIM, font=("Consolas", 10)).grid(row=3, column=0, sticky="w", padx=10, pady=(2, 8))
+        tk.Label(f2, text="速度", bg=BG, fg=FG_DIM, font=("Consolas", 10)).grid(row=4, column=0, sticky="w", padx=10, pady=(2, 8))
         tk.Scale(f2, from_=0.3, to=3.0, resolution=0.1, orient="horizontal", variable=self.speed,
                  bg=BG, fg=FG_DIM, highlightthickness=0, troughcolor="#2a2a2a", length=200
-                 ).grid(row=3, column=1, columnspan=2, sticky="we", pady=(2, 8))
+                 ).grid(row=4, column=1, columnspan=2, sticky="we", pady=(2, 8))
 
         tk.Label(self, text="GpuMon © 2026 姜老阳 PoroJiang", bg=BG, fg=FG_DIM,
                  font=("Consolas", 9)).grid(row=2, column=0, sticky="w", padx=14, pady=(6, 0))
@@ -552,6 +566,7 @@ class SettingsWin(tk.Toplevel):
             if HAS_PET:
                 pet.write_config(PET_CONFIG, {
                     "enabled": bool(self.pet_on.get()),
+                    "character": self._char_by_label.get(self.char_label.get(), "seagull_cat"),
                     "activities": acts or [k for k, _ in ACT_LABELS],
                     "speed": float(self.speed.get()),
                 })
@@ -688,7 +703,8 @@ class Mon(tk.Tk):
                 if cfg.get("enabled", True):
                     acts = cfg.get("activities") or ["workout"]
                     act = acts[self._pet_act_i % len(acts)]
-                    self.pet_photo = ImageTk.PhotoImage(pet.render(act, self._pet_i % 3))
+                    self.pet_photo = ImageTk.PhotoImage(
+                        pet.render(act, self._pet_i % 3, cfg.get("character")))
                     self.pet_lbl.config(image=self.pet_photo)
                     self._pet_i += 1
                     if self._pet_i % 9 == 0:
