@@ -16,7 +16,8 @@ CPU  28%   RAM 16.5/32G   FAN 385/4991/4166/406   TOK 12.3K/min 今日 46.8M
   （ICMP 经隧道测量，目标可改 `PING_TARGET`）、下载 ↓ / 上传 ↑ 速率、息屏倒计时
   （15 分钟无操作自动关屏，动一下鼠标键盘就重新计时）
 - **行2（系统/AI）**：CPU、内存、风扇转速（4 路，Alienware AWCC）、AI Token 消耗
-- **Token 消耗**：每分钟消耗速率 + 今日总量，统计 Hermes / Codex CLI / Claude Code
+- **Token 消耗**：每分钟消耗速率 + 今日总量，统计 9 款工具：
+  Hermes / OpenAI Codex / Claude Code / Gemini CLI / Qwen Code / Cline / Roo Code / Kilo / OpenCode
 - **像素宠物（可自定义）**：海鸥身体 + 猫头的像素小人，在小窗右侧滚动做动作——
   健身（哑铃）、跑步、举重（杠铃）、打羽毛球、跳绳、办公（敲键盘+咖啡杯），
   每个动作 3 帧循环、播 3 轮换下一个；`pet.ini` 里自选动作列表、播放速度、开关。
@@ -34,6 +35,13 @@ Token 统计**只读取各家 AI 工具自己记录的「用量数字」**：
 | Hermes | `state.db` 的 `session_model_usage` 表（token 计数列） | 一切对话/内容字段 |
 | Codex CLI | rollout 日志里的 `token_usage_record` 行（计数字段） | 一切 prompt/代码内容 |
 | Claude Code | 会话 JSONL 的 `usage` 字段 | 一切消息内容 |
+| Gemini CLI / Qwen Code | 会话 JSON 的用量字段（`usageMetadata` 等） | 一切对话内容 |
+| Cline / Roo Code / Kilo | 任务记录 `api_req_started` 的计数字段 | 一切 prompt/代码内容 |
+| OpenCode | 会话 JSON 的 `tokens` 计数字段 | 一切消息内容 |
+
+**统计不了的工具**：Grammarly、Grok / ChatGPT 网页版、Cursor、GitHub Copilot 这类纯云端
+服务不把用量写到本地文件，读不到（不是不想统计）。想要支持新工具：本地只要有用量文件，
+加一个解析器就行——开 issue 或留言说一声。
 
 不读取任何对话内容、代码内容、文件内容；**不联网、不上传、不共享任何数据**。
 统计哪些软件由你在「设置…」窗口里勾选（背后写 `token_sources.ini`，1=统计 0=忽略，保存即生效），

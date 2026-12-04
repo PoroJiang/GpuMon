@@ -182,18 +182,28 @@ _tok_file_cache = {}   # jsonl 路径 -> [已解析字节数, 累计 tokens]
 
 PRIVACY_TEXT = (
     "GpuMon 的 Token 统计只读取各家 AI 工具自己记录的“用量数字”：\n\n"
-    "· Hermes —— state.db 的 session_model_usage 表（token 计数列）\n"
-    "· Codex —— rollout 日志里的 token_usage_record 行（计数字段）\n"
-    "· Claude Code —— 会话 JSONL 的 usage 字段（计数字段）\n\n"
+    "· Hermes（state.db 用量表）· Codex / Claude Code（会话日志计数字段）\n"
+    "· Gemini CLI / Qwen Code · Cline / Roo / Kilo · OpenCode（会话记录计数字段）\n\n"
     "不读取任何对话内容、代码内容、文件内容；\n"
     "不联网、不上传、不共享任何数据。\n\n"
     "统计哪些软件由你决定：右键菜单「设置…」里勾选。\n\n"
     "GpuMon © 2026 姜老阳 PoroJiang"
 )
 
+# 统计源注册表：key = ini 开关名 / label = 设置窗口显示名 / desc = ini 注释
+TOKEN_SOURCES = [
+    ("hermes",   "Hermes",       "Hermes Agent（state.db 用量表）"),
+    ("codex",    "OpenAI Codex", "OpenAI Codex CLI（rollout 用量记录）"),
+    ("claude",   "Claude Code",  "Claude Code（会话 JSONL usage）"),
+    ("gemini",   "Gemini / Qwen", "Gemini CLI / Qwen Code（会话 JSON 用量）"),
+    ("cline",    "Cline / Roo",  "Cline / Roo Code / Kilo（VSCode 插件任务记录）"),
+    ("opencode", "OpenCode",     "OpenCode（会话 JSON 用量）"),
+]
+# 无法本地统计的（纯云端、不落本地用量文件）：Grammarly、Grok/ChatGPT 网页版、Cursor、Copilot
+
 def tok_sources():
-    """统计源开关：token_sources.ini 里 hermes/codex/claude = 1开 0关，改完即时生效。"""
-    en = {"hermes": True, "codex": True, "claude": True}
+    """统计源开关：token_sources.ini 里 key = 1开 0关，改完即时生效。"""
+    en = {key: True for key, _, _ in TOKEN_SOURCES}
     try:
         with open(TOK_CONFIG, encoding="utf-8") as f:
             for line in f:
@@ -300,21 +310,165 @@ def _tok_claude(today):
                 t_today += n
     return t_today, t_total
 
+# ---- 通用 JSON 用量提取：兼容各家字段名（Gemini/OpenAI/Cline/OpenCode 风格）----
+_JSON_CACHE = {}   # 整文件 JSON：path -> [size, mtime, tokens]，没变不重解析
+
+def _usage_pair(d):
+    """从一个 dict 取 (input, output)；认不出返回 None。cache 类字段不计（口径统一）。"""
+    if not isinstance(d, dict):
+        return None
+    if "promptTokenCount" in d or "candidatesTokenCount" in d:      # Gemini
+        i = int(d.get("promptTokenCount") or 0)
+        o = int(d.get("candidatesTokenCount") or 0) + int(d.get("thoughtsTokenCount") or 0)
+        return (i, o)
+    if "input_tokens" in d or "output_tokens" in d:                 # OpenAI / Codex / Claude
+        i = int(d.get("input_tokens") or 0)
+        o = int(d.get("output_tokens") or 0)
+        r = d.get("reasoning_output_tokens", d.get("reasoning_tokens", 0)) or 0
+        return (i, o + int(r))
+    if "inputTokens" in d or "outputTokens" in d:                   # Cline 4.x metrics 等
+        return (int(d.get("inputTokens") or 0), int(d.get("outputTokens") or 0))
+    if "tokensIn" in d or "tokensOut" in d:                         # Cline 旧版
+        return (int(d.get("tokensIn") or 0), int(d.get("tokensOut") or 0))
+    if isinstance(d.get("tokens"), dict):                           # OpenCode: tokens:{input,output,...}
+        t = d["tokens"]
+        return (int(t.get("input") or 0),
+                int(t.get("output") or 0) + int(t.get("reasoning") or 0))
+    return None
+
+def _usage_sum(obj):
+    """递归把整个 JSON 里所有用量 dict 加起来。"""
+    total = 0
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            pair = _usage_pair(cur)
+            if pair:
+                total += pair[0] + pair[1]
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return total
+
+def _cline_ui_usage(obj):
+    """Cline/Roo 的 ui_messages.json：api_req_started 事件的 text 里藏用量 JSON。"""
+    if not isinstance(obj, list):
+        return _usage_sum(obj)
+    total = 0
+    for ev in obj:
+        try:
+            if isinstance(ev, dict) and ev.get("type") == "say" and ev.get("say") == "api_req_started":
+                pair = _usage_pair(json.loads(ev.get("text") or "{}"))
+                if pair:
+                    total += pair[0] + pair[1]
+        except Exception:
+            continue
+    return total
+
+def _json_file_tokens(path, extract):
+    try:
+        st = os.stat(path)
+        ent = _JSON_CACHE.get(path)
+        if ent and ent[0] == st.st_size and ent[1] == st.st_mtime:
+            return ent[2]
+        with open(path, encoding="utf-8", errors="replace") as f:
+            tok = extract(json.load(f))
+        _JSON_CACHE[path] = [st.st_size, st.st_mtime, tok]
+        return tok
+    except Exception:
+        return 0
+
+def _tok_json_dirs(bases, today):
+    """扫一组目录下的 *.json 会话文件（mtime 两天内的），按 mtime 归今日。"""
+    day0 = time.mktime(today.timetuple())
+    t_today = t_all = 0
+    for base in bases:
+        if not base or not os.path.isdir(base):
+            continue
+        for root, _dirs, files in os.walk(base):
+            for name in files:
+                if not name.endswith(".json"):
+                    continue
+                p = os.path.join(root, name)
+                try:
+                    mt = os.path.getmtime(p)
+                except Exception:
+                    continue
+                if mt < day0 - 2 * 86400:
+                    continue
+                n = _json_file_tokens(p, _usage_sum)
+                t_all += n
+                if mt >= day0:
+                    t_today += n
+    return t_today, t_all
+
+def _gemini_dirs():
+    home = os.path.expanduser("~")
+    return [os.path.join(home, ".gemini", "tmp"),      # Gemini CLI
+            os.path.join(home, ".qwen", "tmp")]        # Qwen Code（Gemini 系）
+
+def _opencode_dirs():
+    return [os.path.join(os.path.expanduser("~"), ".local", "share", "opencode"),
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "opencode")]
+
+def _tok_cline(today):
+    """Cline / Roo Code / Kilo：VSCode 系 globalStorage 的任务记录 + Cline 4.x 的 ~/.cline。"""
+    day0 = time.mktime(today.timetuple())
+    bases = []
+    for app in ("Code", "Cursor", "VSCodium", "Windsurf", "Trae"):
+        for ext in ("saoudrizwan.claude-dev", "rooveterinaryinc.roo-cline",
+                    "kilocode.kilo-code", "kilocode.kilo"):
+            bases.append(os.path.join(os.environ.get("APPDATA", ""), app, "User",
+                                      "globalStorage", ext, "tasks"))
+    bases.append(os.path.join(os.path.expanduser("~"), ".cline", "data", "sessions"))
+    t_today = t_all = 0
+    for base in bases:
+        if not os.path.isdir(base):
+            continue
+        for root, _dirs, files in os.walk(base):
+            for name in files:
+                if not name.endswith(".json"):
+                    continue
+                p = os.path.join(root, name)
+                try:
+                    mt = os.path.getmtime(p)
+                except Exception:
+                    continue
+                if mt < day0 - 2 * 86400:
+                    continue
+                if name == "ui_messages.json":
+                    n = _json_file_tokens(p, _cline_ui_usage)
+                elif "message" in name:
+                    n = _json_file_tokens(p, _usage_sum)   # Cline 4.x *.messages.json
+                else:
+                    continue
+                t_all += n
+                if mt >= day0:
+                    t_today += n
+    return t_today, t_all
+
 def token_scan():
     """返回 (今日 tokens, 累计 tokens)。按 token_sources.ini 开关统计；单家失败不影响其他。"""
     today = date.today()
     since_ts = time.mktime(today.timetuple())
     en = tok_sources()
+    fns = {
+        "hermes": lambda: _tok_hermes(since_ts),
+        "codex": lambda: _tok_codex(today),
+        "claude": lambda: _tok_claude(today),
+        "gemini": lambda: _tok_json_dirs(_gemini_dirs(), today),
+        "cline": lambda: _tok_cline(today),
+        "opencode": lambda: _tok_json_dirs(_opencode_dirs(), today),
+    }
     t_today = t_all = 0
-    if en["hermes"]:
-        a, b = _tok_hermes(since_ts)
-        t_today += a; t_all += b
-    if en["codex"]:
-        a, b = _tok_codex(today)
-        t_today += a; t_all += b
-    if en["claude"]:
-        a, b = _tok_claude(today)
-        t_today += a; t_all += b
+    for key, _, _ in TOKEN_SOURCES:
+        if en.get(key) and key in fns:
+            try:
+                a, b = fns[key]()
+                t_today += a; t_all += b
+            except Exception:
+                pass
     return t_today, t_all
 
 # ---- 设置窗口：Token 统计源 + 像素宠物（用户点名：不许弹 .ini 文件，给真窗口）----
@@ -322,20 +476,19 @@ ACT_LABELS = [("workout", "健身"), ("run", "跑步"), ("lift", "举重"),
               ("badminton", "羽毛球"), ("sport", "跳绳"), ("office", "办公")]
 
 def write_tok_sources(en):
-    text = (
-        "# GpuMon Token 统计源开关（1=统计 0=忽略，保存即生效，不用重启）\n"
-        "#\n"
-        "# 隐私承诺：只读取各家 AI 工具自己记录的 token 用量数字，\n"
-        "# 不读取任何对话内容、代码内容、文件内容；不联网、不上传任何数据。\n"
-        "#\n"
-        "# 支持的软件（要加别的软件，跟毛球说一声，加一个解析器就行）：\n"
-        f"hermes = {1 if en.get('hermes', True) else 0}    # Hermes Agent（state.db 的用量表）\n"
-        f"codex  = {1 if en.get('codex', True) else 0}    # OpenAI Codex CLI（rollout 日志的用量记录）\n"
-        f"claude = {1 if en.get('claude', True) else 0}    # Claude Code（会话 JSONL 的 usage 字段）\n"
-    )
+    lines = [
+        "# GpuMon Token 统计源开关（1=统计 0=忽略，保存即生效，不用重启）",
+        "#",
+        "# 隐私承诺：只读取各家 AI 工具自己记录的 token 用量数字，",
+        "# 不读取任何对话内容、代码内容、文件内容；不联网、不上传任何数据。",
+        "#",
+        "# 支持的软件（要加别的软件，跟毛球说一声，加一个解析器就行）：",
+    ]
+    for key, _label, desc in TOKEN_SOURCES:
+        lines.append(f"{key} = {1 if en.get(key, True) else 0}    # {desc}")
     try:
         with open(TOK_CONFIG, "w", encoding="utf-8") as f:
-            f.write(text)
+            f.write("\n".join(lines) + "\n")
         return True
     except Exception:
         return False
@@ -356,12 +509,13 @@ class SettingsWin(tk.Toplevel):
                            bg=BG, fg=FG_OK, font=("Consolas", 10, "bold"))
         f1.grid(row=0, column=0, sticky="we", padx=12, pady=(12, 6))
         self.tok_vars = {}
-        for i, (key, label) in enumerate([("hermes", "Hermes"), ("codex", "Codex CLI"), ("claude", "Claude Code")]):
+        for i, (key, label, _desc) in enumerate(TOKEN_SOURCES):
             v = tk.IntVar(self, value=1 if tok.get(key, True) else 0)
             self.tok_vars[key] = v
             tk.Checkbutton(f1, text=label, variable=v, bg=BG, fg=FG_DIM, selectcolor=BG,
                            activebackground=BG, activeforeground=FG_OK,
-                           font=("Consolas", 10)).grid(row=0, column=i, sticky="w", padx=10, pady=5)
+                           font=("Consolas", 10)).grid(row=i // 3, column=i % 3,
+                                                       sticky="w", padx=10, pady=2)
 
         f2 = tk.LabelFrame(self, text=" 像素宠物（海鸥身 + 猫头） ",
                            bg=BG, fg=FG_OK, font=("Consolas", 10, "bold"))
