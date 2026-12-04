@@ -1,21 +1,24 @@
 # GpuMon — 贴在任务栏里的两行硬件监控小窗
 
 一个 40 多像素高的常驻小窗，**嵌在 Windows 任务栏条内部左下角**，两行定宽文字 +
-右侧一个「干劲」Emoji，外加系统托盘图标。tkinter 单文件，无服务、无网络、无遥测。
+右侧一个像素宠物，外加系统托盘图标。tkinter，无服务、无网络、无遥测。
 
 ```
-GPU  16%  1.9/8G  53°C   PING 185ms   ↓  18K ↑ 684K   🙂
-CPU  28%   RAM 16.5/32G   FAN 385/4991/4166/406   息屏 14:26   TOK 12.3K/min 今日 46.8M
+GPU  16%  1.9/8G  53°C   PING 185ms   ↓  18K ↑ 684K   息屏 14:26   🐱像素宠物
+CPU  28%   RAM 16.5/32G   FAN 385/4991/4166/406   TOK 12.3K/min 今日 46.8M
 ```
 
 ## 功能
 
 - **行1（硬件/网络）**：GPU 占用率、显存 used/total、GPU 温度、VPN 链路 ping
-  （ICMP 经隧道测量，目标可改 `PING_TARGET`）、下载 ↓ / 上传 ↑ 速率
-- **行2（系统/AI）**：CPU、内存、风扇转速（4 路，Alienware AWCC）、息屏倒计时
-  （15 分钟无操作自动关屏，动一下鼠标键盘就重新计时）、AI Token 消耗
+  （ICMP 经隧道测量，目标可改 `PING_TARGET`）、下载 ↓ / 上传 ↑ 速率、息屏倒计时
+  （15 分钟无操作自动关屏，动一下鼠标键盘就重新计时）
+- **行2（系统/AI）**：CPU、内存、风扇转速（4 路，Alienware AWCC）、AI Token 消耗
 - **Token 消耗**：每分钟消耗速率 + 今日总量，统计 Hermes / Codex CLI / Claude Code
-- **干劲 Emoji**：今日 token 消耗越多，等级越高、表情越燃；等级内每 45 秒随机换
+- **像素宠物（可自定义）**：海鸥身体 + 猫头的像素小人，在小窗右侧滚动做动作——
+  健身（哑铃）、跑步、举重（杠铃）、打羽毛球、跳绳、办公（敲键盘+咖啡杯），
+  每个动作 3 帧循环、播 3 轮换下一个；`pet.ini` 里自选动作列表、播放速度、开关。
+  宠物关闭或缺依赖时自动退回随机「干劲」Emoji（今日 token 越多表情越燃）
 - **托盘图标**：绿=显示中/灰=已隐藏；左键切换显隐，右键菜单=息屏 / Token 统计源设置 /
   隐私说明 / 退出
 - **自愈**：窗口每 2 秒按内容重算尺寸、按任务栏条位置自动归位、强制置顶（全屏游戏
@@ -56,6 +59,7 @@ Token 统计**只读取各家 AI 工具自己记录的「用量数字」**：
 | 息屏时间（默认 15 分钟） | `gpumon.pyw` 里的 `IDLE_LIMIT_S` |
 | ping 目标（默认 8.8.8.8，走隧道） | `PING_TARGET` |
 | Token 统计哪些软件 | `token_sources.ini`（托盘右键菜单直达） |
+| 宠物动作/速度/开关 | `pet.ini`（托盘右键菜单直达） |
 | 新增统计的 AI 软件 | `gpumon.pyw` 加一个 `_extract_xxx` + 目录扫描函数，配置里加一个键 |
 
 Token 口径：input + output + reasoning（Codex 的 `total_tokens` 已含缓存命中部分，
@@ -65,6 +69,13 @@ Token 口径：input + output + reasoning（Codex 的 `total_tokens` 已含缓�
 
 实测约 **38 MB 私有内存 / 59 MB 工作集**（含托盘图标栈 Pillow+pystray ≈ 7 MB）。
 纯跑数据约 12 MB；要极限瘦身可去掉托盘图标，意义不大。
+
+## macOS 版（beta）
+
+`gpumon_mac.pyw`：同一套两行排版 + 像素宠物 + Token 统计，平台差异：
+GPU/风扇在 Mac 上显示 n/a（无 nvidia-smi/AWCC），息屏用 `osascript` 取闲置时间 +
+`pmset displaysleepnow`，窗口为屏幕左下角可拖动的置顶小窗。
+**注意：未经真机验证**，欢迎提 issue 反馈。
 
 ## License
 

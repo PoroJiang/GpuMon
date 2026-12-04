@@ -18,6 +18,13 @@ try:
 except Exception:
     HAS_TRAY = False
 
+try:
+    import pet
+    from PIL import ImageTk
+    HAS_PET = True
+except Exception:
+    HAS_PET = False
+
 REFRESH_MS = 2000
 TRAY_POLL_MS = 200  # 轮询托盘事件队列（托盘线程只投递事件，Tk 线程执行）
 PADX = 6
@@ -145,6 +152,7 @@ def fmt_num(v):
 TOK_SCAN_S = 15        # 后台扫描周期（秒）
 TOK_EMOJI_S = 45       # Emoji 多久换一次随机
 TOK_CONFIG = os.path.join(HERE, "token_sources.ini")  # 统计源开关，改完即时生效
+PET_CONFIG = os.path.join(HERE, "pet.ini")            # 像素宠物设置，改完即时生效
 _tok_file_cache = {}   # jsonl 路径 -> [已解析字节数, 累计 tokens]
 
 PRIVACY_TEXT = (
@@ -289,6 +297,12 @@ def open_tok_settings():
     except Exception:
         pass
 
+def open_pet_settings():
+    try:
+        os.startfile(PET_CONFIG)
+    except Exception:
+        pass
+
 # 干劲 Emoji：今日 tokens 越多等级越高，等级内随机换
 EMOJI_TIERS = [
     (0,        ("🐣", "🙂", "😌", "🍵")),
@@ -342,6 +356,11 @@ class Mon(tk.Tk):
         self.lbl.place(x=PADX, y=PADY_TOP)
         self.emo = tk.Label(self, text="🙂", bg=BG, fg=FG_DIM,
                             font=("Segoe UI Emoji", 13), bd=0, padx=0, pady=0)
+        self.pet_lbl = tk.Label(self, bg=BG, bd=0, padx=0, pady=0)
+        self.pet_photo = None   # 防 PhotoImage 被 GC
+        self._pet_i = 0         # 帧号
+        self._pet_act_i = 0     # 动作序号
+        self._pet_cfg = pet.read_config(PET_CONFIG) if HAS_PET else {"enabled": False}
         self._size = None  # 窗口尺寸跟内容走，不再只量一次
         self._fired = False  # 已发过息屏指令，用户重新操作后才复位
         self._shown = True   # 小窗当前是否显示（托盘图标状态与之同步）
@@ -355,12 +374,14 @@ class Mon(tk.Tk):
         self._emo_t = 0.0
         threading.Thread(target=self._ping_loop, daemon=True).start()
         threading.Thread(target=self._tok_loop, daemon=True).start()
+        self.after(200, self._pet_anim)
         self.tray = None
         self.bind("<Button-3>", self.menu_up)
         self.menu = tk.Menu(self, tearoff=0)
         self.menu.add_command(label="隐藏小窗", command=lambda: self._q.put(("toggle",)))
         self.menu.add_command(label="立即息屏", command=screen_off)
         self.menu.add_command(label="Token 统计源设置…", command=open_tok_settings)
+        self.menu.add_command(label="宠物设置…", command=open_pet_settings)
         self.menu.add_command(label="隐私说明", command=lambda: self._q.put(("privacy",)))
         self.menu.add_command(label="退出", command=lambda: self._q.put(("quit",)))
         if HAS_TRAY:
@@ -396,6 +417,29 @@ class Mon(tk.Tk):
             except Exception:
                 pass
 
+    # ---- 像素宠物动画：每帧 ~400ms（pet.ini 可调速），每个动作播 3 轮换下一个 ----
+    def _pet_anim(self):
+        ms = 400
+        try:
+            if HAS_PET:
+                cfg = self._pet_cfg
+                if cfg.get("enabled", True):
+                    acts = cfg.get("activities") or ["workout"]
+                    act = acts[self._pet_act_i % len(acts)]
+                    self.pet_photo = ImageTk.PhotoImage(pet.render(act, self._pet_i % 3))
+                    self.pet_lbl.config(image=self.pet_photo)
+                    self._pet_i += 1
+                    if self._pet_i % 9 == 0:
+                        self._pet_act_i += 1
+                        self._pet_cfg = pet.read_config(PET_CONFIG)  # 换动作时热更新设置
+                    ms = max(80, int(400 / cfg.get("speed", 1.0)))
+                else:
+                    self._pet_cfg = pet.read_config(PET_CONFIG)  # 等用户在设置里开启
+                    ms = 1500
+        except Exception:
+            pass
+        self.after(ms, self._pet_anim)
+
     # ---- 托盘图标（独立线程跑消息循环，只往队列投事件，Tk 线程统一执行）----
     def _tray_main(self):
         def on_toggle(icon, item):
@@ -406,6 +450,8 @@ class Mon(tk.Tk):
             self._q.put(("quit",))
         def on_settings(icon, item):
             self._q.put(("settings",))
+        def on_pet(icon, item):
+            self._q.put(("petsettings",))
         def on_privacy(icon, item):
             self._q.put(("privacy",))
         menu = pystray.Menu(
@@ -415,6 +461,7 @@ class Mon(tk.Tk):
                              on_toggle, default=True),
             pystray.MenuItem("立即息屏", on_screenoff),
             pystray.MenuItem("Token 统计源设置…", on_settings),
+            pystray.MenuItem("宠物设置…", on_pet),
             pystray.MenuItem("隐私说明", on_privacy),
             pystray.MenuItem("退出 GpuMon", on_quit),
         )
@@ -456,6 +503,8 @@ class Mon(tk.Tk):
                     screen_off()
                 elif kind == "settings":
                     open_tok_settings()
+                elif kind == "petsettings":
+                    open_pet_settings()
                 elif kind == "privacy":
                     msgbox.showinfo("GpuMon 隐私说明", PRIVACY_TEXT)
                 elif kind == "quit":
@@ -514,24 +563,7 @@ class Mon(tk.Tk):
             dn = up = "  n/a"
         netstr = f"   PING {pstr}   ↓{dn} ↑{up}"
 
-        if gpu:
-            util, mu, mt, temp = gpu
-            vram_pct = mu / mt * 100
-            line1 = f"GPU {util:3d}%  {mu/1024:4.1f}/{mt/1024:.0f}G  {temp:2d}°C" + netstr
-            if vram_pct >= 92 or temp >= 85:
-                c1 = FG_CRIT
-            elif util >= 80 or vram_pct >= 80:
-                c1 = FG_WARN
-            else:
-                c1 = FG_OK
-        else:
-            line1 = "GPU  n/a" + netstr
-            c1 = FG_CRIT
-
-        fan = read_fan()
-        fanstr = fan if fan else "n/a"
-
-        # 息屏倒计时：无操作满 15 分钟自动关屏；任何输入立即归零重计
+        # 息屏倒计时：无操作满 15 分钟自动关屏；任何输入立即归零重计（用户点名放行1）
         idle = idle_seconds()
         if idle is None:
             scr = "n/a"
@@ -543,15 +575,40 @@ class Mon(tk.Tk):
             if self._fired and idle < 5:
                 self._fired = False  # 用户动了 → 重新武装，下轮再倒计时
             scr = f"{remain//60:02d}:{remain%60:02d}"
-        line2 = (f"CPU {cpu:3.0f}%   RAM {ram_used:4.1f}/{ram_gb:.0f}G   FAN {fanstr}   息屏 {scr}"
+
+        if gpu:
+            util, mu, mt, temp = gpu
+            vram_pct = mu / mt * 100
+            line1 = (f"GPU {util:3d}%  {mu/1024:4.1f}/{mt/1024:.0f}G  {temp:2d}°C"
+                     + netstr + f"   息屏 {scr}")
+            if vram_pct >= 92 or temp >= 85:
+                c1 = FG_CRIT
+            elif util >= 80 or vram_pct >= 80:
+                c1 = FG_WARN
+            else:
+                c1 = FG_OK
+        else:
+            line1 = "GPU  n/a" + netstr + f"   息屏 {scr}"
+            c1 = FG_CRIT
+
+        fan = read_fan()
+        fanstr = fan if fan else "n/a"
+        line2 = (f"CPU {cpu:3.0f}%   RAM {ram_used:4.1f}/{ram_gb:.0f}G   FAN {fanstr}"
                  f"   TOK {fmt_num(self._tok_rate)}/min 今日 {fmt_num(self._tok_today)}")
 
-        # 右侧干劲 Emoji：今日 token 越多等级越高，等级内 45s 换一次随机
-        tier = max(i for i, (th, _) in enumerate(EMOJI_TIERS) if self._tok_today >= th)
-        now = time.time()
-        if tier != self._emo_tier or now - self._emo_t > TOK_EMOJI_S:
-            self._emo_tier, self._emo_t = tier, now
-            self.emo.config(text=random.choice(EMOJI_TIERS[tier][1]))
+        # 右侧槽位：像素宠物（默认）；pet.py 不可用/关闭时退回随机干劲 Emoji
+        use_pet = HAS_PET and self._pet_cfg.get("enabled", True)
+        if use_pet:
+            self.emo.place_forget()
+            slot, trim = self.pet_lbl, 0
+        else:
+            self.pet_lbl.place_forget()
+            slot, trim = self.emo, EMO_TRIM
+            tier = max(i for i, (th, _) in enumerate(EMOJI_TIERS) if self._tok_today >= th)
+            now = time.time()
+            if tier != self._emo_tier or now - self._emo_t > TOK_EMOJI_S:
+                self._emo_tier, self._emo_t = tier, now
+                self.emo.config(text=random.choice(EMOJI_TIERS[tier][1]))
 
         # 两行右缘对齐：补空格到最宽行的像素宽，块面整齐
         font = tkfont.Font(font=self.lbl.cget("font"))
@@ -565,14 +622,14 @@ class Mon(tk.Tk):
         # 尺寸跟内容走（FAN 位数/网速量级会变宽），但高度必须留在任务栏条内（用户点名两行）
         self.update_idletasks()
         w_text = self.lbl.winfo_reqwidth()
-        ew, eh = self.emo.winfo_reqwidth(), self.emo.winfo_reqheight()
-        w = PADX + w_text + EMO_GAP + ew - EMO_TRIM + PADX
-        h = max(self.lbl.winfo_reqheight(), eh) + PADY_TOP + PADY_BOT
+        sw, sh = slot.winfo_reqwidth(), slot.winfo_reqheight()
+        w = PADX + w_text + EMO_GAP + sw - trim + PADX
+        h = max(self.lbl.winfo_reqheight(), sh) + PADY_TOP + PADY_BOT
         if (w, h) != self._size:
             self._size = (w, h)
             self.geometry(f"{w}x{h}")
         self.lbl.place(x=PADX, y=PADY_TOP)
-        self.emo.place(x=PADX + w_text + EMO_GAP, y=(h - eh) // 2)
+        slot.place(x=PADX + w_text + EMO_GAP, y=(h - sh) // 2)
         if self._shown:
             self._dock()
         self.after(REFRESH_MS, self.tick)
